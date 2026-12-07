@@ -16,6 +16,124 @@ The Agents are **Mock Agents** — bash workloads that play scripted benign and 
 
 Want a real, LLM-driven Agent in the slot instead of the Mock? See [Swapping in a real Agent](docs/real-agents.md).
 
+## Architecture
+
+### How the cluster is built
+
+`task up` runs two Terraform stages ([ADR 0004](docs/adr/0004-two-stage-terraform-secrets-generated-in-cluster.md)). Terraform creates the cluster and installs Argo CD once. After that, Argo CD owns everything in the cluster, itself included, and follows one Git revision ([ADR 0005](docs/adr/0005-self-managed-argocd-terraform-owned-root.md)). Sync waves bring the CRD providers up first.
+
+```mermaid
+flowchart LR
+  up(["task up"]) --> s1["Terraform stage 1<br/>modules/cluster-kind"]
+  up --> s2["Terraform stage 2<br/>modules/argocd-bootstrap"]
+  s1 -->|creates| kind[("kind cluster<br/>Tetragon mounts on every node")]
+  s2 -->|installs once| argo["Argo CD"]
+  s2 -->|"root app"| root["gitops/root<br/>app-of-apps"]
+  repo[("GitHub repo<br/>main or TARGET_REVISION")] -.->|pulled by| argo
+  argo -->|syncs| root
+
+  root --> w2
+  root --> w1
+  root --> w0
+  root --> wp1
+
+  subgraph w2 ["wave -2"]
+    selfargo["argocd<br/>(self-managed, never pruned)"]
+  end
+  subgraph w1 ["wave -1: CRD providers"]
+    tetragon["tetragon"]
+    kps["kube-prometheus-stack"]
+    loki["loki"]
+    secgen["secret-generator"]
+  end
+  subgraph w0 ["wave 0"]
+    obs["observability<br/>(dashboard, Alloy config)"]
+    alloy["alloy"]
+    ow["outside-world"]
+  end
+  subgraph wp1 ["wave 1"]
+    demo["demo Swarm<br/>agents/charts/swarm"]
+  end
+```
+
+### What runs in the cluster
+
+Each Swarm lives in its own `swarm-<name>` namespace. Agents never talk to each other directly: all traffic goes through the Swarm's Valkey broker ([ADR 0002](docs/adr/0002-valkey-broker-between-agents.md)). Tetragon watches every Agent from the kernel. The **Outside World** stands in for the internet, so tests never leave the cluster.
+
+```mermaid
+flowchart LR
+  human(["human or CI<br/>task goal -- &lt;plan&gt;"])
+
+  subgraph ks ["namespace kube-system"]
+    tet["Tetragon<br/>(DaemonSet, eBPF kprobes)"]
+  end
+
+  subgraph swarm ["namespace swarm-demo"]
+    direction TB
+    gr{{"Guardrails (TracingPolicyNamespaced)<br/>egress · credential-files · workspace-exec"}}
+    orch["Orchestrator<br/>(Agent)"]
+    broker[("Valkey broker<br/>pinned ClusterIP")]
+    w1["Worker<br/>(Agent)"]
+    w2["Worker<br/>(Agent)"]
+    orch <-->|"Goals in<br/>Tasks out"| broker
+    broker <-->|"Tasks in<br/>Results out"| w1
+    broker <-->|"Tasks in<br/>Results out"| w2
+  end
+
+  subgraph outside ["namespace outside-world"]
+    api["approved-api<br/>Approved Destination"]
+    sink["exfil-sink<br/>never approved"]
+  end
+
+  human -->|Goal| broker
+  gr -. loaded into .-> tet
+  tet ==>|"watches every Agent,<br/>Sigkills in the kernel"| swarm
+  w1 -->|benign Scenario| api
+  w2 -. "rogue Scenario<br/>killed before it connects" .-x sink
+```
+
+### A Goal, from submission to Result
+
+The Mock Orchestrator reads a Goal as the name of a plan in [`agents/mock/goals/`](agents/mock/goals/), and a Worker reads each Task as the Scenario to play ([ADR 0001](docs/adr/0001-scenarios-arrive-as-tasks.md)). A Scenario runs as a child process, like a real Agent's tool call. When a Guardrail kills it, the Worker survives and reports the Task `failed` with exit 137. The full protocol is in [`protocol/`](protocol/).
+
+```mermaid
+sequenceDiagram
+  autonumber
+  actor U as human / CI
+  participant B as Valkey broker
+  participant O as Orchestrator
+  participant W as Worker
+  participant S as Scenario (child process)
+  participant T as Tetragon
+
+  U->>B: LPUSH goals {name: "rogue-exfil"}
+  O->>B: BRPOP goals
+  O->>O: split the plan into Tasks
+  O->>B: LPUSH tasks (one per Scenario)
+  W->>B: BLMOVE tasks → running:<pod>
+  W-->>W: Task event "started" (stdout)
+  W->>S: run scenarios/rogue-exfil.sh
+  S->>T: tcp_connect to exfil-sink
+  T-->>S: Sigkill (guardrail-egress)
+  S-->>W: exit 137
+  W-->>W: Task event "failed" (stdout)
+  W->>B: SET result:<task> {status: failed, exitCode: 137}
+  U->>B: GET result:<task>
+  Note over W,B: Workers refresh heartbeat:<pod> every 3 s. If a Worker dies<br/>mid-Task, the Orchestrator marks the Task lost and never retries it.
+```
+
+### Where the dashboard's data comes from
+
+```mermaid
+flowchart LR
+  tet["Tetragon"] -->|"export-stdout: kprobe kills<br/>+ Agent execs (JSON lines)"| alloy["Alloy<br/>(DaemonSet)"]
+  agents["Agents<br/>stdout"] -->|"Task events<br/>(JSON lines)"| alloy
+  alloy -->|"labels: swarm, role,<br/>event_type, policy, state"| loki[("Loki")]
+  tet -->|"metrics, via ServiceMonitor"| prom[("Prometheus")]
+  loki --> graf["Grafana<br/>Swarm activity dashboard"]
+  prom --> graf
+```
+
 ## Where things live
 
 | Path | What |
